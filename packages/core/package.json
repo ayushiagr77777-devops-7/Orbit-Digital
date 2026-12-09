@@ -1,0 +1,37 @@
+{
+  "name": "@orbit/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Runtime-agnostic GraphQL schema, resolvers and data layer shared by Lambda and Fargate",
+  "exports": {
+    ".": "./src/index.ts",
+    "./aws": "./src/aws/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:unit": "vitest run test/unit",
+    "test:integration": "vitest run test/integration"
+  },
+  "dependencies": {
+    "@apollo/server": "5.5.4",
+    "@aws-sdk/client-apigatewaymanagementapi": "3.1187.0",
+    "@aws-sdk/client-dynamodb": "3.1187.0",
+    "@aws-sdk/client-secrets-manager": "3.1187.0",
+    "@aws-sdk/client-sns": "3.1187.0",
+    "@aws-sdk/lib-dynamodb": "3.1187.0",
+    "@envelop/core": "5.6.1",
+    "@escape.tech/graphql-armor": "3.2.1",
+    "@escape.tech/graphql-armor-types": "0.7.1",
+    "@graphql-tools/schema": "11.0.10",
+    "dataloader": "2.2.3",
+    "graphql": "16.15.0",
+    "node-pg-migrate": "9.0.1",
+    "pg": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1"
+  }
+}

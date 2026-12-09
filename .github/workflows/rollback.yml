@@ -1,0 +1,88 @@
+# Puts a stage back on an earlier commit. Use it when a release is live but misbehaving.
+# Each part can be rolled back alone. Database migrations are NOT undone (see docs/monitoring-rollback.md).
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Which environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+      commit:
+        description: Full git commit SHA to go back to (a commit that was deployed before)
+        type: string
+        required: true
+      parts:
+        description: What to roll back
+        type: choice
+        options: [all, api-only, reports-only, storefront-only]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: ${{ inputs.stage }}
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      STAGE: ${{ inputs.stage }}
+      RELEASE: ${{ inputs.commit }}
+      APP_VERSION: ${{ inputs.commit }}
+      SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - name: Check the commit looks like a full SHA
+        run: |
+          [[ "$RELEASE" =~ ^[0-9a-f]{40}$ ]] || { echo "Give the full 40 character commit SHA"; exit 1; }
+      # The helper scripts come from the current branch. The code to restore comes from the old commit.
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          path: target
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: scripts/ci/load-settings.sh
+
+      - name: Reports service back to the old image
+        if: inputs.parts == 'all' || inputs.parts == 'reports-only'
+        run: |
+          aws ecr describe-images --repository-name "${ECR_REPOSITORY_URL##*/}" --image-ids imageTag="$RELEASE" >/dev/null
+          scripts/ci/deploy-ecs.sh
+
+      - name: GraphQL API back to the old code
+        if: inputs.parts == 'all' || inputs.parts == 'api-only'
+        working-directory: target
+        run: |
+          npm ci
+          npm run build --workspace @orbit/lambda-api
+          cd apps/lambda-api
+          npx serverless deploy --stage "$STAGE" --region "$AWS_REGION"
+
+      - name: Storefront back to the old release
+        if: inputs.parts == 'all' || inputs.parts == 'storefront-only'
+        run: scripts/ci/switch-frontend.sh
+
+      - name: Read the API addresses
+        run: scripts/ci/load-stack-outputs.sh
+      - name: Smoke test
+        run: scripts/ci/smoke.sh "$HTTP_API_URL" "$WEB_ORIGIN"
+      - name: Summary
+        if: always()
+        run: scripts/ci/summary.sh "rollback ${{ job.status }}"

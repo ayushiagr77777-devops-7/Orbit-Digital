@@ -1,0 +1,25 @@
+{
+  "name": "@orbit/fargate-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Node HTTP adapter for the shared GraphQL core. MODULES=reports in AWS, MODULES=all locally",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "migrate": "tsx src/cli.ts migrate-and-seed",
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@orbit/core": "*",
+    "@apollo/server": "5.5.4",
+    "graphql": "16.15.0",
+    "graphql-ws": "6.5.0",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2",
+    "esbuild": "0.28.2"
+  }
+}

@@ -1,0 +1,150 @@
+# Deploys to AWS. A push to main deploys "dev" automatically. "prod" is started by hand and
+# waits for a reviewer (set Required reviewers on the GitHub Environment "prod").
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Where to deploy
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+permissions:
+  contents: read
+
+# Only one deployment per stage at a time. A running deploy is never cancelled halfway.
+concurrency:
+  group: deploy-${{ inputs.stage || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with:
+      run_all: true
+
+  # ---- Step 1: infrastructure (terraform apply) ----
+  infrastructure:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.stage || 'dev' }}
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/terraform
+    env:
+      STAGE: ${{ inputs.stage || 'dev' }}
+      TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+      TF_VAR_github_repo: ${{ github.repository }}
+      TF_VAR_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_TERRAFORM_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: >-
+          terraform init -input=false
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=orbit-digital/${STAGE}/terraform.tfstate"
+          -backend-config="region=${{ vars.AWS_REGION }}"
+          -backend-config="use_lockfile=true"
+      - run: terraform plan -input=false -var-file="envs/${STAGE}.tfvars" -out=tfplan
+      - run: terraform apply -input=false tfplan
+
+  # ---- Steps 2 to 7: application ----
+  deploy:
+    needs: infrastructure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.stage || 'dev' }}
+    permissions:
+      id-token: write # lets the job ask GitHub for a short-lived identity token (OIDC)
+      contents: read
+    env:
+      STAGE: ${{ inputs.stage || 'dev' }}
+      RELEASE: ${{ github.sha }}
+      APP_VERSION: ${{ github.sha }}
+      SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Sign in to AWS with OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Load settings published by Terraform
+        run: scripts/ci/load-settings.sh
+
+      - name: Build the Lambda bundles
+        run: npm run build --workspace @orbit/lambda-api
+
+      # Migrations first, while the old version still serves traffic (expand and contract).
+      - name: Run database migrations (migrate Lambda inside the VPC)
+        run: scripts/ci/migrate.sh
+
+      # ---- Reports service (Fargate) ----
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2.2.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build and push the image (tag = git commit)
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: apps/fargate-api/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.ECR_REPOSITORY_URL }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Roll out the new task definition and wait until stable
+        run: scripts/ci/deploy-ecs.sh
+
+      # ---- GraphQL API (Lambda, canary) ----
+      - name: Deploy with Serverless Framework (CodeDeploy shifts traffic in steps)
+        run: scripts/ci/deploy-lambda.sh
+      - name: First deployment only, run migrations now that the function exists
+        if: env.MIGRATE_AFTER_DEPLOY == '1'
+        run: scripts/ci/migrate.sh run
+      - name: Read the API addresses
+        run: scripts/ci/load-stack-outputs.sh
+      - name: Smoke test the API
+        run: scripts/ci/smoke.sh "$HTTP_API_URL"
+
+      # ---- Storefront (S3 + CloudFront) ----
+      - name: Build the storefront against this stage's API
+        run: npm run build --workspace @orbit/frontend -- --base "/releases/$RELEASE/"
+        env:
+          VITE_API_URL: ${{ env.HTTP_API_URL }}
+          VITE_WS_URL: ${{ env.WEBSOCKET_URL }}
+      - name: Publish the release and switch to it
+        run: scripts/ci/release-frontend.sh
+      - name: Smoke test everything, including the website
+        run: scripts/ci/smoke.sh "$HTTP_API_URL" "$WEB_ORIGIN"
+
+      # ---- If anything above failed, put every layer back and fail the workflow ----
+      - name: Roll back all layers to the previous version
+        if: failure()
+        run: scripts/ci/rollback-on-failure.sh
+
+      - name: Deployment summary
+        if: always()
+        run: scripts/ci/summary.sh "${{ job.status }}"

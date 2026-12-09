@@ -1,0 +1,6 @@
+# Copy to backend-dev.hcl and fill in the bucket name printed by ./bootstrap.
+bucket       = "REPLACE-with-state-bucket-name"
+key          = "orbit-digital/dev/terraform.tfstate"
+region       = "ap-south-1"
+use_lockfile = true
+encrypt      = true

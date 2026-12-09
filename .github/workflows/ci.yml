@@ -1,0 +1,164 @@
+# Runs on every pull request and every push. Only the plan job talks to AWS (read-only).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call: # the deploy workflow reuses these checks
+    inputs:
+      run_all:
+        description: Ignore path filters and run every check
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.run_all || false }}
+  cancel-in-progress: true
+
+jobs:
+  # Path filters: skip checks for parts of the repo that did not change.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+      infra: ${{ steps.filter.outputs.infra }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dorny/paths-filter@v4.0.3
+        id: filter
+        with:
+          filters: |
+            app:
+              - 'apps/**'
+              - 'packages/**'
+              - 'package*.json'
+              - 'tsconfig.base.json'
+              - 'eslint.config.js'
+              - '.github/workflows/**'
+            infra:
+              - 'infra/**'
+              - '.github/workflows/**'
+
+  quality:
+    name: Lint, types, unit and integration tests, builds
+    needs: changes
+    if: inputs.run_all || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: orbit
+          POSTGRES_PASSWORD: orbit_ci_only
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U orbit" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://orbit:orbit_ci_only@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Unit and component tests (all workspaces)
+        run: npm test
+      # Called out on its own so it is easy to find in the log: stock 10, 200 shoppers at once,
+      # exactly 10 orders, 190 rejections, stock ends at 0.
+      - name: Concurrency test (zero overselling)
+        run: npx vitest run test/integration/concurrency.test.ts
+        working-directory: packages/core
+      - name: Build every deployable
+        run: |
+          npm run build --workspace @orbit/fargate-api
+          npm run build --workspace @orbit/lambda-api
+          npm run build --workspace @orbit/frontend
+      - name: Dependency audit (fails on high severity in shipped code)
+        run: npm audit --omit=dev --audit-level=high
+
+  image:
+    name: Container image builds and starts
+    needs: changes
+    if: inputs.run_all || needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: apps/fargate-api/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: orbit-digital-api:ci
+      - name: Image refuses to start without configuration (proves it reads its settings)
+        run: |
+          if docker run --rm orbit-digital-api:ci; then
+            echo "expected the container to fail without a database setting"; exit 1
+          fi
+
+  terraform:
+    name: Terraform format and validate
+    needs: changes
+    if: inputs.run_all || needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  # terraform plan on pull requests, with a read-only role. Skipped until the repository
+  # variable AWS_PLAN_ROLE_ARN exists, so the repo works before any AWS account is set up.
+  plan:
+    name: Terraform plan (read-only)
+    needs: [changes, terraform]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.infra == 'true' && vars.AWS_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/terraform
+    env:
+      TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+      TF_VAR_github_repo: ${{ github.repository }}
+      TF_VAR_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: 1.17.3
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: >-
+          terraform init -input=false
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=orbit-digital/prod/terraform.tfstate"
+          -backend-config="region=${{ vars.AWS_REGION }}"
+          -backend-config="use_lockfile=true"
+      # -lock=false: the read-only role may not write the lock file. A plan changes nothing.
+      - run: terraform plan -input=false -lock=false -var-file=envs/prod.tfvars -no-color

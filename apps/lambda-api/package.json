@@ -1,0 +1,23 @@
+{
+  "name": "@orbit/lambda-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AWS Lambda adapter for the shared GraphQL core: HTTP API plus WebSocket routes",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@orbit/core": "*",
+    "@apollo/server": "5.5.4",
+    "@as-integrations/aws-lambda": "4.1.0",
+    "graphql": "16.15.0"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "8.10.164",
+    "esbuild": "0.28.2",
+    "serverless": "4.48.0"
+  }
+}

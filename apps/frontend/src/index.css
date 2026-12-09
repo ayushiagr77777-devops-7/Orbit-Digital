@@ -1,0 +1,136 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+
+/* Orbit Digital design tokens. Original palette, not borrowed from any retailer. */
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+
+  --color-navy-900: #0b1026;
+  --color-navy-800: #141b3a;
+  --color-navy-700: #1e2749;
+  --color-navy-600: #2c3760;
+
+  --color-orbit-50: #eef1ff;
+  --color-orbit-100: #dde3ff;
+  --color-orbit-600: #3d5afe;
+  --color-orbit-700: #2f46c8;
+
+  --color-amber-100: #fff3dc;
+  --color-amber-500: #ffb020;
+  --color-amber-600: #e89a00;
+
+  --color-danger-50: #fdeceb;
+  --color-danger-600: #d92d20;
+  --color-danger-700: #b42318;
+
+  --color-success-50: #e7f6ee;
+  --color-success-700: #0a7a42;
+
+  --color-ink-900: #111827;
+  --color-ink-600: #4b5563;
+  --color-ink-300: #d1d5db;
+  --color-canvas: #f5f6fa;
+
+  --radius-card: 10px;
+  --shadow-card: 0 1px 2px rgb(11 16 38 / 0.06), 0 2px 8px rgb(11 16 38 / 0.05);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+body {
+  @apply bg-canvas text-ink-900 antialiased;
+  font-family: var(--font-sans);
+}
+
+/* Visible keyboard focus everywhere. */
+:focus-visible {
+  outline: 2px solid var(--color-orbit-600);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.sr-only-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* A calm highlight when a live number changes. */
+@keyframes flash-bg {
+  0% {
+    background-color: var(--color-amber-500);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.flash {
+  animation: flash-bg 1.2s ease-out;
+  border-radius: 4px;
+}
+/* A gentle pulse on low-stock badges. */
+@keyframes soft-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+.pulse-soft {
+  animation: soft-pulse 2s ease-in-out infinite;
+}
+@keyframes confetti-fall {
+  0% {
+    transform: translateY(-20px) rotate(0);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(260px) rotate(540deg);
+    opacity: 0;
+  }
+}
+.confetti {
+  animation: confetti-fall 2.4s ease-in forwards;
+}
+@keyframes shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
+}
+.skeleton {
+  background: linear-gradient(90deg, #e5e7eb 25%, #f3f4f6 37%, #e5e7eb 63%);
+  background-size: 800px 100%;
+  animation: shimmer 1.4s infinite linear;
+}
+
+/* Respect people who ask for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .flash,
+  .pulse-soft,
+  .confetti,
+  .skeleton {
+    animation: none !important;
+  }
+  .flash {
+    background-color: var(--color-amber-100);
+  }
+}
+
+.hide-scrollbar {
+  scrollbar-width: none;
+}
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}

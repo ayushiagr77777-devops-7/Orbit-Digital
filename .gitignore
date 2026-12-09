@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+coverage/
+.env
+.env.*
+!.env.example
+*.tfstate
+*.tfstate.*
+.terraform/
+.serverless/
+.DS_Store
+
+# Real backend settings and variable files may hold account details
+infra/terraform/envs/backend-*.hcl
+*.tfstate
+*.tfstate.*

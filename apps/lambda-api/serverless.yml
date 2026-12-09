@@ -1,0 +1,298 @@
+# Lambda side of Orbit Digital: the public GraphQL API (HTTP) and the live-update
+# WebSocket API. Everything it needs from the network, database and secrets is created
+# by Terraform and handed over through SSM Parameter Store (non-secret values only).
+# Terraform owns: VPC, RDS and proxy, IAM roles (one per function), DynamoDB, SNS, secrets, IAM roles, Fargate, S3, CloudFront.
+# Serverless owns: the Lambda functions, both API Gateways and the canary rollout.
+service: orbit-digital-api
+frameworkVersion: '4'
+
+params:
+  default:
+    # Where the infrastructure values live. Terraform writes them (Phase 4).
+    ssm: /orbit-digital/${sls:stage}
+    # Gradual rollout. Production sends 10 percent of traffic to the new version first.
+    deployConfig: CodeDeployDefault.LambdaCanary10Percent5Minutes
+    reservedConcurrency: 50
+    # API Gateway throttling per stage: steady requests per second and short bursts.
+    # A simple brake on bots during the sale. WAF (Terraform, optional) adds per-IP limits.
+    throttleRate: 1000
+    throttleBurst: 2000
+    # Optional pre-warming for the sale: provisioned concurrency on the "live" alias
+    # between these UTC times. 0 turns it off (the default, because it costs money).
+    saleWarmCapacity: 0
+    saleWarmStart: cron(30 18 27 11 ? *)
+    saleWarmEnd: cron(30 18 30 11 ? *)
+  dev:
+    deployConfig: CodeDeployDefault.LambdaAllAtOnce
+    reservedConcurrency: 10
+    throttleRate: 50
+    throttleBurst: 100
+
+provider:
+  name: aws
+  runtime: nodejs24.x
+  architecture: arm64
+  region: ${opt:region, 'ap-south-1'}
+  stage: ${opt:stage, 'dev'}
+  memorySize: 512
+  timeout: 10
+  logRetentionInDays: 14
+  # No shared role: each function below uses its own least-privilege role from Terraform.
+  vpc:
+    securityGroupIds:
+      - ${ssm:${param:ssm}/lambda/security-group-id}
+    subnetIds: ${split(${ssm:${param:ssm}/network/private-subnet-ids}, ',')}
+  httpApi:
+    payload: '2.0'
+    cors:
+      allowedOrigins:
+        - ${ssm:${param:ssm}/web/origin}
+      allowedHeaders: [content-type, x-admin-token, x-request-id]
+      allowedMethods: [GET, POST, OPTIONS]
+      maxAge: 600
+    metrics: true
+  environment:
+    NODE_ENV: production
+    METRICS_MODE: emf
+    MODULES: all
+    APP_VERSION: ${env:APP_VERSION, 'local'}
+    # Non-secret locations. The secret values themselves are read at runtime.
+    DB_HOST: ${ssm:${param:ssm}/db/proxy-host}
+    DB_NAME: orbit
+    DB_SSL: require
+    DB_POOL_MAX: '2'
+    AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+    DB_SECRET_ARN: ${ssm:${param:ssm}/db/secret-arn}
+    ADMIN_TOKEN_SECRET_ARN: ${ssm:${param:ssm}/admin-token/secret-arn}
+    REPORTS_URL: ${ssm:${param:ssm}/reports/url}
+    LOW_STOCK_TOPIC_ARN: ${ssm:${param:ssm}/alerts/topic-arn}
+    WS_TABLE_NAME: ${ssm:${param:ssm}/ws/table-name}
+    # The Management API address. Only the HTTP function reads it. The WebSocket
+    # functions work it out from the incoming event (see apps/lambda-api/src/ws.ts).
+    WS_MANAGEMENT_ENDPOINT:
+      Fn::Join:
+        - ''
+        - - https://
+          - !Ref WebsocketsApi
+          - .execute-api.
+          - !Ref AWS::Region
+          - .amazonaws.com/
+          - ${sls:stage}
+
+package:
+  individually: true
+  patterns:
+    - '!**'
+
+functions:
+  graphql:
+    handler: dist/http.graphqlHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/graphql}
+    package:
+      patterns: [dist/http.mjs]
+    reservedConcurrency: ${param:reservedConcurrency}
+    events:
+      - httpApi: 'POST /graphql'
+      - httpApi: 'OPTIONS /graphql'
+
+  health:
+    handler: dist/http.healthHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/health}
+    package:
+      patterns: [dist/http.mjs]
+    timeout: 3
+    events:
+      - httpApi: 'GET /health'
+
+  wsConnect:
+    handler: dist/ws.connectHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/wsConnect}
+    package:
+      patterns: [dist/ws.mjs]
+    events:
+      - websocket: { route: $connect }
+
+  wsDisconnect:
+    handler: dist/ws.disconnectHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/wsDisconnect}
+    package:
+      patterns: [dist/ws.mjs]
+    events:
+      - websocket: { route: $disconnect }
+
+  wsDefault:
+    handler: dist/ws.messageHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/wsDefault}
+    package:
+      patterns: [dist/ws.mjs]
+    events:
+      - websocket: { route: $default }
+
+  # Runs migrations and the seed inside the VPC. The pipeline invokes it: GitHub runners
+  # cannot reach the private database.
+  migrate:
+    handler: dist/jobs.migrateHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/migrate}
+    package:
+      patterns: [dist/jobs.mjs, dist/migrations/**]
+    timeout: 300
+    reservedConcurrency: 1 # never two migrations at once
+
+  # Every minute: publish OversoldUnits (must be 0). An alarm fires if it ever is not.
+  oversellCheck:
+    handler: dist/jobs.oversellCheckHandler
+    role: ${ssm:${param:ssm}/lambda/role-arn/oversellCheck}
+    package:
+      patterns: [dist/jobs.mjs]
+    timeout: 30
+    events:
+      - schedule: rate(1 minute)
+
+resources:
+  # Canary rollout, written as plain CloudFormation (no plugin to keep up to date).
+  #  1. A new Lambda version is published whenever APP_VERSION changes.
+  #  2. The "live" alias points at it. CodeDeploy moves traffic gradually and rolls back
+  #     on its own if the alarm below fires during the shift.
+  #  3. The HTTP API calls the alias, not $LATEST, so traffic follows the alias.
+  Conditions:
+    SaleWarmEnabled: !Not [!Equals ['${param:saleWarmCapacity}', '0']]
+
+  Resources:
+    # ---- Alarms on the API Gateway APIs (their ids only exist inside this stack) ----
+    HttpApi5xxAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: orbit-digital-${sls:stage}-http-api-5xx
+        AlarmDescription: The public GraphQL API is returning server errors.
+        Namespace: AWS/ApiGateway
+        MetricName: 5xx
+        Dimensions:
+          - Name: ApiId
+            Value: !Ref HttpApi
+          - Name: Stage
+            Value: $default
+        Statistic: Sum
+        Period: 60
+        EvaluationPeriods: 2
+        Threshold: 5
+        ComparisonOperator: GreaterThanOrEqualToThreshold
+        TreatMissingData: notBreaching
+        AlarmActions: ['${ssm:${param:ssm}/alerts/topic-arn}']
+
+    HttpApiLatencyAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: orbit-digital-${sls:stage}-http-api-latency-p95
+        AlarmDescription: Public GraphQL API p95 latency above 2 seconds.
+        Namespace: AWS/ApiGateway
+        MetricName: Latency
+        Dimensions:
+          - Name: ApiId
+            Value: !Ref HttpApi
+          - Name: Stage
+            Value: $default
+        ExtendedStatistic: p95
+        Period: 60
+        EvaluationPeriods: 3
+        DatapointsToAlarm: 2
+        Threshold: 2000
+        ComparisonOperator: GreaterThanThreshold
+        TreatMissingData: notBreaching
+        AlarmActions: ['${ssm:${param:ssm}/alerts/topic-arn}']
+
+    # ---- Optional pre-warming for the sale (scheduled provisioned concurrency) ----
+    SaleWarmTarget:
+      Type: AWS::ApplicationAutoScaling::ScalableTarget
+      Condition: SaleWarmEnabled
+      DependsOn: GraphqlAlias
+      Properties:
+        ServiceNamespace: lambda
+        ScalableDimension: lambda:function:ProvisionedConcurrency
+        ResourceId: !Join [':', ['function', !Ref GraphqlLambdaFunction, 'live']]
+        MinCapacity: 0
+        MaxCapacity: ${param:saleWarmCapacity}
+        ScheduledActions:
+          - ScheduledActionName: sale-warm-up
+            Schedule: ${param:saleWarmStart}
+            ScalableTargetAction:
+              MinCapacity: ${param:saleWarmCapacity}
+              MaxCapacity: ${param:saleWarmCapacity}
+          - ScheduledActionName: sale-cool-down
+            Schedule: ${param:saleWarmEnd}
+            ScalableTargetAction:
+              MinCapacity: 0
+              MaxCapacity: 0
+
+    GraphqlVersion:
+      Type: AWS::Lambda::Version
+      DeletionPolicy: Retain # keep old versions so a rollback has something to go back to
+      Properties:
+        FunctionName: !Ref GraphqlLambdaFunction
+        Description: ${env:APP_VERSION, 'local'}
+
+    GraphqlAlias:
+      Type: AWS::Lambda::Alias
+      UpdatePolicy:
+        CodeDeployLambdaAliasUpdate:
+          ApplicationName: !Ref CanaryApplication
+          DeploymentGroupName: !Ref CanaryDeploymentGroup
+      Properties:
+        FunctionName: !Ref GraphqlLambdaFunction
+        FunctionVersion: !GetAtt GraphqlVersion.Version
+        Name: live
+
+    CanaryApplication:
+      Type: AWS::CodeDeploy::Application
+      Properties:
+        ComputePlatform: Lambda
+
+    CanaryDeploymentGroup:
+      Type: AWS::CodeDeploy::DeploymentGroup
+      Properties:
+        ApplicationName: !Ref CanaryApplication
+        ServiceRoleArn: ${ssm:${param:ssm}/codedeploy/role-arn}
+        DeploymentConfigName: ${param:deployConfig}
+        DeploymentStyle:
+          DeploymentType: BLUE_GREEN
+          DeploymentOption: WITH_TRAFFIC_CONTROL
+        AutoRollbackConfiguration:
+          Enabled: true
+          Events: [DEPLOYMENT_FAILURE, DEPLOYMENT_STOP_ON_ALARM]
+        AlarmConfiguration:
+          Enabled: true
+          Alarms:
+            - Name: ${ssm:${param:ssm}/alarms/api-errors-name}
+            - Name: ${ssm:${param:ssm}/alarms/api-latency-name}
+
+  # Point the HTTP API at the alias instead of the unversioned function, and add throttling.
+  extensions:
+    HttpApiStage:
+      Properties:
+        DefaultRouteSettings:
+          ThrottlingRateLimit: ${param:throttleRate}
+          ThrottlingBurstLimit: ${param:throttleBurst}
+    WebsocketsDeploymentStage:
+      Properties:
+        DefaultRouteSettings:
+          ThrottlingRateLimit: ${param:throttleRate}
+          ThrottlingBurstLimit: ${param:throttleBurst}
+    HttpApiIntegrationGraphql:
+      Properties:
+        IntegrationUri: !Ref GraphqlAlias
+    GraphqlLambdaPermissionHttpApi:
+      Properties:
+        FunctionName: !Ref GraphqlAlias
+
+  Outputs:
+    HttpApiUrl:
+      Value: !GetAtt HttpApi.ApiEndpoint
+    WebSocketUrl:
+      Value:
+        Fn::Join:
+          - ''
+          - - wss://
+            - !Ref WebsocketsApi
+            - .execute-api.
+            - !Ref AWS::Region
+            - .amazonaws.com/
+            - ${sls:stage}
